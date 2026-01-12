@@ -1,0 +1,17 @@
+# apt-aggressive-mark configuration file example
+#
+# This file lists packages that "must remain manually installed"
+# These are typically tool packages required for your work/usage habits
+#
+# Usage:
+#   1. Copy this file to /etc/apt-aggressive-mark.conf or ~/.config/apt-aggressive-mark.conf
+#   2. Edit according to your needs, one package name per line
+#   3. Lines starting with # are treated as comments
+
+emacs
+git
+git-lfs
+curl
+wget
+rsync
+build-essential

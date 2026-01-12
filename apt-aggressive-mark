@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""
+apt-aggressive-mark - Automatically mark packages as auto-installed
+
+Marks packages that are dependencies of other packages as auto-installed,
+while ensuring whitelist packages remain manually installed.
+Orphaned packages (not depended upon) are not marked to avoid removal by autoremove.
+"""
+
+import subprocess
+import argparse
+import sys
+import os
+from pathlib import Path
+from typing import Set, List, Dict
+
+
+class AptAggressiveMark:
+    """APT package marking manager"""
+
+    def __init__(self, config_path: str = None, verbose: bool = False):
+        self.config_path = config_path
+        self.verbose = verbose
+        self.whitelist: Set[str] = set()
+        self.manual_packages: Set[str] = set()
+        self.auto_packages: Set[str] = set()
+        self.rdeps_cache: Dict[str, Set[str]] = {}
+
+    def log(self, message: str, force: bool = False):
+        """Output log message"""
+        if self.verbose or force:
+            print(message)
+
+    def run_command(self, cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
+        """Execute system command"""
+        self.log(f"Running command: {' '.join(cmd)}")
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=check
+            )
+            return result
+        except subprocess.CalledProcessError as e:
+            print(f"Error: Command failed: {' '.join(cmd)}", file=sys.stderr)
+            print(f"Error message: {e.stderr}", file=sys.stderr)
+            sys.exit(1)
+
+    def find_config_file(self) -> Path:
+        """Find configuration file"""
+        if self.config_path:
+            path = Path(self.config_path)
+            if not path.exists():
+                print(f"Error: Specified config file does not exist: {self.config_path}", file=sys.stderr)
+                sys.exit(1)
+            return path
+
+        # Search for config files in order
+        possible_paths = [
+            Path.home() / '.config' / 'apt-aggressive-mark.conf',
+            Path('/etc/apt-aggressive-mark.conf'),
+            Path.cwd() / 'config.example',  # For development
+        ]
+
+        for path in possible_paths:
+            if path.exists():
+                self.log(f"Using config file: {path}")
+                return path
+
+        print("Error: Config file not found. Please create one of the following files:", file=sys.stderr)
+        for path in possible_paths[:-1]:
+            print(f"  - {path}", file=sys.stderr)
+        sys.exit(1)
+
+    def load_config(self):
+        """Load whitelist from config file"""
+        config_file = self.find_config_file()
+        self.log(f"Loading config file: {config_file}")
+
+        with open(config_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                # Ignore empty lines and comments
+                if line and not line.startswith('#'):
+                    self.whitelist.add(line)
+
+        self.log(f"Whitelist package count: {len(self.whitelist)}")
+        if self.verbose:
+            for pkg in sorted(self.whitelist):
+                self.log(f"  - {pkg}")
+
+    def get_manual_packages(self):
+        """Get all manually installed packages"""
+        self.log("Querying manually installed packages...")
+        result = self.run_command(['apt-mark', 'showmanual'])
+        self.manual_packages = set(result.stdout.strip().split('\n'))
+        self.log(f"Manually installed package count: {len(self.manual_packages)}")
+
+    def get_auto_packages(self):
+        """Get all automatically installed packages"""
+        self.log("Querying automatically installed packages...")
+        result = self.run_command(['apt-mark', 'showauto'])
+        self.auto_packages = set(result.stdout.strip().split('\n'))
+        self.log(f"Automatically installed package count: {len(self.auto_packages)}")
+
+    def get_reverse_dependencies(self, package: str) -> Set[str]:
+        """Get reverse dependencies of specified package (which installed packages depend on it)"""
+        if package in self.rdeps_cache:
+            return self.rdeps_cache[package]
+
+        result = self.run_command(
+            ['apt-cache', 'rdepends', '--installed', '--no-recommends',
+             '--no-suggests', '--no-conflicts', '--no-breaks',
+             '--no-replaces', '--no-enhances', package],
+            check=False
+        )
+
+        rdeps = set()
+        lines = result.stdout.strip().split('\n')
+
+        # First line is package name, second line is "Reverse Depends:", then dependency list
+        for line in lines[2:]:
+            line = line.strip()
+            if line and not line.startswith('|'):  # Ignore subsequent options of OR dependencies
+                # Remove possible version information
+                pkg = line.split(':')[0].strip()
+                if pkg:
+                    rdeps.add(pkg)
+
+        self.rdeps_cache[package] = rdeps
+        return rdeps
+
+    def calculate_packages_to_mark_auto(self) -> Set[str]:
+        """
+        Calculate packages that can be marked as auto-installed
+
+        Logic: Only mark manual packages that are "depended upon by other packages" and "not in whitelist"
+        This way orphaned packages (not depended upon) remain manually installed and won't be removed by autoremove
+        """
+        self.log("Calculating packages that can be marked as auto-installed...")
+
+        # 1. Find all manual packages that are "depended upon by other packages"
+        self.log("Checking reverse dependencies of each manual package...")
+        has_rdeps = set()
+
+        for pkg in self.manual_packages:
+            rdeps = self.get_reverse_dependencies(pkg)
+            if rdeps:  # Has packages depending on it
+                has_rdeps.add(pkg)
+
+        self.log(f"Manual packages with reverse dependencies: {len(has_rdeps)}")
+
+        # 2. Find installed packages in whitelist
+        installed_whitelist = set()
+        for pkg in self.whitelist:
+            if pkg in self.manual_packages or pkg in self.auto_packages:
+                installed_whitelist.add(pkg)
+            else:
+                self.log(f"Warning: Package '{pkg}' in whitelist is not installed", force=True)
+
+        self.log(f"Installed packages in whitelist: {len(installed_whitelist)}")
+
+        # 3. Can mark as auto = packages with rdeps - whitelist packages
+        can_mark_auto = has_rdeps - installed_whitelist
+
+        self.log(f"Packages that can be marked as auto-installed: {len(can_mark_auto)}")
+        return can_mark_auto
+
+    def dry_run_autoremove(self, packages_to_mark: Set[str]) -> bool:
+        """
+        Simulate autoremove execution to check if packages will be removed
+        Returns True if safe (no packages will be removed)
+
+        Note: This temporarily marks packages as auto, checks autoremove,
+        then reverts the changes. Requires root privileges.
+        """
+        if not packages_to_mark:
+            return True
+
+        self.log("Running safety check (simulating autoremove)...")
+
+        # Save original state for rollback
+        packages_list = list(packages_to_mark)
+        will_remove = False
+
+        try:
+            # Temporarily mark packages as auto
+            for pkg in packages_list:
+                result = self.run_command(['apt-mark', 'auto', pkg], check=False)
+                if result.returncode != 0:
+                    self.log(f"Warning: Failed to temporarily mark {pkg} as auto", force=True)
+
+            # Check what autoremove would do
+            result = subprocess.run(
+                ['apt-get', '-s', 'autoremove'],
+                capture_output=True,
+                text=True
+            )
+
+            # Analyze output
+            output = result.stdout
+            for line in output.split('\n'):
+                if 'The following packages will be REMOVED:' in line:
+                    self.log("Warning: After marking, autoremove will remove the following packages:", force=True)
+                    idx = output.find('The following packages will be REMOVED:')
+                    remaining = output[idx:]
+                    print(remaining.split('\n\n')[0], file=sys.stderr)
+                    will_remove = True
+                    break
+
+        finally:
+            # Always revert changes (mark back to manual)
+            self.log("Reverting temporary changes...")
+            for pkg in packages_list:
+                self.run_command(['apt-mark', 'manual', pkg], check=False)
+
+        if not will_remove:
+            self.log("Safety check passed: No packages will be removed")
+
+        return not will_remove
+
+    def mark_packages_auto(self, packages: Set[str], dry_run: bool = False):
+        """Mark packages as auto-installed"""
+        if not packages:
+            self.log("No packages to mark", force=True)
+            return
+
+        if dry_run:
+            # In dry-run mode, don't actually mark anything
+            return
+
+        self.log(f"Starting to mark {len(packages)} packages as auto-installed...")
+
+        # Execute in batches for efficiency
+        batch_size = 50
+        packages_list = list(packages)
+
+        for i in range(0, len(packages_list), batch_size):
+            batch = packages_list[i:i+batch_size]
+            cmd = ['apt-mark', 'auto'] + batch
+            self.run_command(cmd)
+            self.log(f"Processed {min(i+batch_size, len(packages_list))}/{len(packages_list)} packages")
+
+        self.log("Marking completed!", force=True)
+
+    def report_changed_packages(self, packages: Set[str], dry_run: bool = False):
+        """
+        Show report of packages that were/will be changed
+
+        Args:
+            packages: Set of packages that were/will be marked as auto
+            dry_run: Whether this is a dry-run
+        """
+        if not packages:
+            return
+
+        print("\n" + "=" * 60)
+        if dry_run:
+            print("DRY-RUN: The following packages will be marked as auto-installed:")
+        else:
+            print("The following packages were marked as auto-installed:")
+        print("=" * 60)
+
+        for pkg in sorted(packages):
+            print(f"  {pkg}")
+
+        print("=" * 60)
+        if dry_run:
+            print(f"Total: {len(packages)} packages will change from manual to auto")
+        else:
+            print(f"Total: {len(packages)} packages changed from manual to auto")
+        print("=" * 60)
+
+    def list_manual_packages_report(self, packages_to_mark: Set[str] = None, dry_run: bool = False):
+        """
+        List all manually installed packages
+
+        Args:
+            packages_to_mark: If dry-run, pass packages to be marked as auto
+            dry_run: Whether in dry-run mode
+        """
+        if dry_run and packages_to_mark:
+            # Dry-run mode: Calculate expected remaining manual packages
+            remaining_manual = self.manual_packages - packages_to_mark
+            print("\n" + "=" * 60)
+            print("Expected remaining manually installed packages after execution")
+            print("=" * 60)
+        else:
+            # After actual execution: Re-query manual packages
+            self.get_manual_packages()
+            remaining_manual = self.manual_packages
+            print("\n" + "=" * 60)
+            print("Current manually installed packages")
+            print("=" * 60)
+
+        # Sort alphabetically and mark whitelist
+        sorted_packages = sorted(remaining_manual)
+
+        whitelist_count = 0
+        other_count = 0
+
+        for pkg in sorted_packages:
+            if pkg in self.whitelist:
+                print(f"  [W] {pkg}")
+                whitelist_count += 1
+            else:
+                print(f"      {pkg}")
+                other_count += 1
+
+        print("=" * 60)
+        print(f"Total: {len(remaining_manual)} packages")
+        print(f"  - Whitelist packages: {whitelist_count}")
+        print(f"  - Other manual packages: {other_count}")
+        print("=" * 60)
+        print("\nNote: [W] indicates packages in whitelist")
+
+    def run(self, dry_run: bool = False, skip_safety_check: bool = False, list_manual: bool = False):
+        """Main execution flow"""
+        # Check if running as root
+        if os.geteuid() != 0 and not dry_run:
+            print("Error: This program requires root privileges (or use --dry-run for testing)", file=sys.stderr)
+            sys.exit(1)
+
+        # Load configuration
+        self.load_config()
+
+        if not self.whitelist:
+            print("Warning: Whitelist is empty, this will mark all packages as auto-installed!", file=sys.stderr)
+            print("This is dangerous, please check your config file.", file=sys.stderr)
+            sys.exit(1)
+
+        # Get package information
+        self.get_manual_packages()
+        self.get_auto_packages()
+
+        # Calculate packages to mark
+        packages_to_mark = self.calculate_packages_to_mark_auto()
+
+        if not packages_to_mark:
+            self.log("No packages need to be marked as auto-installed", force=True)
+            # If no packages to mark but user requested list, still list
+            if list_manual:
+                self.list_manual_packages_report(dry_run=False)
+            return
+
+        # Safety check (only for actual execution, not dry-run)
+        if not dry_run and not skip_safety_check:
+            if not self.dry_run_autoremove(packages_to_mark):
+                print("\nError: Safety check failed!", file=sys.stderr)
+                print("After marking these packages, autoremove will remove packages.", file=sys.stderr)
+                print("Please check your whitelist configuration.", file=sys.stderr)
+                print("If you are sure you want to continue, use --skip-safety-check parameter.", file=sys.stderr)
+                sys.exit(1)
+
+        # Execute marking
+        self.mark_packages_auto(packages_to_mark, dry_run=dry_run)
+
+        # Always show report of changed packages
+        self.report_changed_packages(packages_to_mark, dry_run=dry_run)
+
+        # Optionally show manual packages list
+        if list_manual:
+            self.list_manual_packages_report(
+                packages_to_mark=packages_to_mark if dry_run else None,
+                dry_run=dry_run
+            )
+
+        if not dry_run:
+            print("\nCompleted! You can run the following commands to verify:")
+            print("  apt-get autoremove --dry-run")
+            print("  apt-mark showmanual | wc -l")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Automatically mark packages as auto-installed while keeping whitelist packages manually installed',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Dry-run mode (does not modify anything)
+  %(prog)s --dry-run
+
+  # Dry-run and list expected remaining manual packages
+  %(prog)s --dry-run --list-manual
+
+  # Use custom config file
+  %(prog)s --config /path/to/config
+
+  # Actually execute (requires root)
+  sudo %(prog)s
+
+  # Execute and list manual packages after execution
+  sudo %(prog)s --list-manual
+
+  # Verbose output
+  sudo %(prog)s --verbose
+
+Config file locations (searched in order):
+  1. Path specified by --config
+  2. ~/.config/apt-aggressive-mark.conf
+  3. /etc/apt-aggressive-mark.conf
+        """
+    )
+
+    parser.add_argument(
+        '-c', '--config',
+        help='Specify config file path'
+    )
+
+    parser.add_argument(
+        '-d', '--dry-run',
+        action='store_true',
+        help='Dry-run mode, only show what will be done without modifying'
+    )
+
+    parser.add_argument(
+        '-v', '--verbose',
+        action='store_true',
+        help='Show detailed execution process'
+    )
+
+    parser.add_argument(
+        '--skip-safety-check',
+        action='store_true',
+        help='Skip safety check (not recommended)'
+    )
+
+    parser.add_argument(
+        '-l', '--list-manual',
+        action='store_true',
+        help='List all manually installed packages after completion (marking whitelist packages)'
+    )
+
+    args = parser.parse_args()
+
+    # Create and execute
+    marker = AptAggressiveMark(
+        config_path=args.config,
+        verbose=args.verbose
+    )
+
+    marker.run(
+        dry_run=args.dry_run,
+        skip_safety_check=args.skip_safety_check,
+        list_manual=args.list_manual
+    )
+
+
+if __name__ == '__main__':
+    main()
